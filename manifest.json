@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ClassMarker Eishockey Regeltest Helper",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Lernt richtige Antworten beim Eishockey-Regeltest auf ClassMarker und füllt sie automatisch aus.",
   "permissions": [
     "storage",
@@ -42,7 +42,8 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "regelwerk.json"
+        "regelwerk.json",
+        "Situation-Handbook-DE/IIHF-Situation-Handbook-2026-27-DE.md"
       ],
       "matches": [
         "https://*.classmarker.com/*",

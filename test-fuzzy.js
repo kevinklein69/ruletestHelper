@@ -8,7 +8,7 @@ vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(dir + 'content.js', 'utf8').replace(/\ninit\(\);\s*$/, ''), ctx);
 for (const file of ['eishockey-antworten-merged.json', 'bev-fragenkatalog-antworten.json']) {
   const all = JSON.parse(fs.readFileSync(dir + file, 'utf8'));
-  delete all.__regelangaben;   // rule references, not a question
+  delete all.__regelangaben; delete all.__ausstehend;   // reserved keys, not questions
   let hits = 0, wrong = 0;
   for (const [key, val] of Object.entries(all)) {
     const rest = { ...all }; delete rest[key];
@@ -77,3 +77,15 @@ check('darf ein spieler ohne helm auf der strafbank sitzen, wenn das spiel läuf
 check('darf ein spieler ohne helm auf der spielerbank sitzen, wenn das spiel ruht?', false);
 check('ein spieler darf ohne helm auf der spielerbank sitzen, wenn das spiel läuft?', false);
 console.error('self-check ok');
+
+// Situation Handbook: parsed, cited rules found, BEV reference pulls a situation of that rule to the top.
+{
+  const S = ctx.parseSituations(fs.readFileSync(dir + 'Situation-Handbook-DE/IIHF-Situation-Handbook-2026-27-DE.md', 'utf8'));
+  const s52 = S.find(s => s.id === '5.2');
+  if (S.length < 600 || s52.rule !== 'Regel 5 – Mannschaften' || s52.cites.join() !== '5.2,78.5' || !s52.a.startsWith('Die Haupt'))
+    throw new Error('situation parse failed');
+  ctx.__s = S; vm.runInContext('situations = buildIndex(globalThis.__s, s => s.rule + " " + s.q + " " + s.a)', ctx);
+  if (!ctx.findSituations('stock messen kapitän', 'RG 10.5')[0].cites.some(c => c.startsWith('10')))
+    throw new Error('situation ref failed');
+  console.error('situations ok');
+}

@@ -59,14 +59,16 @@ Die Extension läuft auch im BEV-Fragenkatalog — mit einem **eigenen, getrennt
 
 ### 📖 Regelstellen im Vergleichsfenster
 
-Bei nicht exakt bekannten Fragen zeigt das Vergleichsfenster die passendsten Abschnitte aus dem Regelbuch (aufklappbar mit vollem Text). `regelwerk.json` (IIHF-Regelbuch 2025/26 DE + BEV-Regel-Update 2026/27) liegt bereits im Repo – nichts zu tun. Nur bei einem neuen Regelbuch neu bauen:
+Bei nicht exakt bekannten Fragen zeigt das Vergleichsfenster die passendsten Abschnitte aus dem Regelbuch (aufklappbar mit vollem Text). `regelwerk.json` (IIHF-Regelbuch 2025/26 DE + BEV-Regel-Update 2026/27 + BEV-Durchführungsbestimmungen 2026/27) liegt bereits im Repo – nichts zu tun. Nur bei einem neuen Regelbuch neu bauen:
 
 ```bash
 pip install pypdf
-python3 build-regelwerk.py "2025-2026 IIHF Regelbuch DE V1.0.pdf" "BEV_Regelupdate_2026-27_Kompakt.pdf"
+python3 build-regelwerk.py "2025-2026 IIHF Regelbuch DE V1.0.pdf" "BEV_Regelupdate_2026-27_Kompakt.pdf" "DFBst_2026_2027_Finale_Fassung_28102026.pdf"
 ```
 
 Einträge aus dem Regel-Update erscheinen als **🆕** direkt bei der betroffenen Regel (das Regelbuch selbst ist dort noch die alte Fassung). Danach die Extension unter `chrome://extensions` neu laden.
+
+Durchführungsbestimmungen erscheinen als „DFBst 3.4.2.2 …“; von den Anlagen nur die spielrelevanten (B, C, D, L, M, N, Q). Darunter zeigt das Fenster die passendsten Situationen aus `Situation-Handbook-DE/` (eigene DE-Übersetzung des IIHF Situation Handbook).
 
 ---
 

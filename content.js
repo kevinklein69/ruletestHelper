@@ -9,6 +9,7 @@ const OTHER_KEY    = IS_BEV ? 'cm_eishockey_answers' : 'bev_fragenkatalog_answer
 const PENDING_KEY  = 'cm_pending_answers';
 const REFS_KEY     = 'bev_rule_refs';   // question key → BEV solution reference ("RG 40 PHYSISCHE …")
 const REFS_EXPORT  = '__regelangaben';  // reserved key for them in the exported answers JSON
+const PENDING_EXPORT = '__ausstehend';  // reserved key: unconfirmed quiz clicks in the export
 const EXPORT_NAME  = IS_BEV ? 'bev-fragenkatalog-antworten' : 'eishockey-antworten';
 const EXPORT_TITLE = IS_BEV ? 'BEV-Fragenkatalog – Antworten' : 'Eishockey Regeltest – Antworten';
 
@@ -169,9 +170,18 @@ function getQuestionKey(listEl) {
 // remembered per overlay in chrome.storage; double-click on the head resets to the default spot.
 function makeDraggable(el, headSel) {
   const key = 'cmPos_' + el.id;
-  const place = p => Object.assign(el.style, p
-    ? { left: p.x + 'px', top: p.y + 'px', right: 'auto', width: p.w ? p.w + 'px' : '' }
-    : { left: '', top: '', right: '', width: '' });
+  // Stored spot may come from a bigger screen → clamp into the current viewport on every
+  // apply (also on resize); the stored value stays untouched for when the big screen is back.
+  let cur = null;
+  const apply = () => {
+    if (!cur) return Object.assign(el.style, { left: '', top: '', right: '', width: '' });
+    const w = cur.w ? Math.min(cur.w, innerWidth) : 0;
+    Object.assign(el.style, { right: 'auto', width: w ? w + 'px' : '' });
+    el.style.left = Math.max(0, Math.min(cur.x, innerWidth - el.offsetWidth)) + 'px';
+    el.style.top = Math.max(0, Math.min(cur.y, innerHeight - el.offsetHeight)) + 'px';
+  };
+  const place = p => { cur = p; apply(); };
+  addEventListener('resize', apply);
   try { chrome.storage.local.get([key], r => r[key] && place(r[key])); } catch {}
   el.addEventListener('dblclick', e => {
     if (!e.target.closest(headSel) || e.target.closest('button')) return;
@@ -649,7 +659,13 @@ function mergePending() {
   });
 
   if (merged > 0) saveAnswers();
-  clearPending();
+  // Keep clicks the results page couldn't confirm (marker page, question not shown or not
+  // graded there) instead of deleting them — they ride along in the export as __ausstehend and
+  // are the only record of what was answered. Previously a whole test's clicks were lost here.
+  if (pageUsesMarkers) {
+    Object.keys(pendingAnswers).forEach(k => { if (knownAnswers[k]) delete pendingAnswers[k]; });
+    savePending();
+  } else clearPending();
   return merged;
 }
 
@@ -739,7 +755,8 @@ function looseSimilarity(a, b) {
 
 // ─── Rulebook search (regelwerk.json, built locally by build-regelwerk.py) ────
 // BM25 over rule sections; query = question + options. Shows where to look, not an answer.
-let rules = null;   // [{ id, title, rule, text, terms: Map, len }]
+let rules = null;   // [{ id, title, rule, text, terms: Map, len }] + .idf, .avg
+let situations = null;   // IIHF Situation Handbook DE: [{ id, rule, q, a, cites, terms, len }] + .idf, .avg
 let ruleIdf = null;
 let ruleWords = new Map();   // raw word → count, for splitting compounds in questions
 
@@ -754,30 +771,67 @@ const stem = w => {
 const SYNONYMS = {
   th: 'torhüter', ref: 'schiedsrichter', refs: 'schiedsrichter', sr: 'schiedsrichter',
   lp: 'linienrichter', linesman: 'linienrichter', ps: 'strafschuss', penaltyschuss: 'strafschuss',
-  penalty: 'strafschuss', vz: 'verteidigungszone', az: 'angriffszone', nz: 'neutrale', ez: 'endzone',
+  penalty: 'strafschuss', penaltyschusses: 'strafschuss', penaltyschusse: 'strafschuss',
+  penaltyschutze: 'strafschuss', penaltyschutzen: 'strafschuss', penaltyschutz: 'strafschuss', vz: 'verteidigungszone', az: 'angriffszone', nz: 'neutrale', ez: 'endzone',
   roughing: 'übertriebene', overtime: 'verlängerung', spd: 'spieldauer', ja: '', nein: '',
+  // Situation Handbook (own DE translation) → rulebook wording
+  hauptschiedsrichter: 'schiedsrichter', alleingang: 'break away', breakaway: 'break away',
+  mittelanspielpunkt: 'anspielpunkt mitte', consultant: 'verantwortlichen', sperrbereich: 'trapezförmiger bereich',
+  puckkontrolle: 'puckbesitz', kinnriemen: 'kinnband', querstange: 'latte', aberkennen: 'aberkannt',
+  vermessung: 'messen', vermessungen: 'messen', vermessen: 'messen', mannschaftspersonal: 'teampersonal',
+  teamoffizielle: 'teampersonal', teamoffiziellen: 'teampersonal', teamoffizieller: 'teampersonal',
 };
 // Cut to 7 chars so inflections the suffix stripper misses still meet ("verschiebt"/"Verschiebens").
 // Rulebook says "Time-out" in the text, questions say "Auszeit".
 const ruleTerms = text => tokenize(text.replace(/time\s*-?\s*outs?/gi, ' auszeit '))
-  .map(w => w in SYNONYMS ? tokenize(SYNONYMS[w])[0] : w).filter(Boolean).map(w => stem(w).slice(0, 7));
+  .flatMap(w => w in SYNONYMS ? tokenize(SYNONYMS[w]) : [w]).map(w => stem(w).slice(0, 7));
+
+// BM25 index over docs; text(d) = what is searchable.
+function buildIndex(docs, text) {
+  docs.forEach(d => {
+    d.terms = new Map();
+    ruleTerms(text(d)).forEach(t => d.terms.set(t, (d.terms.get(t) || 0) + 1));
+    d.len = [...d.terms.values()].reduce((a, b) => a + b, 0);
+  });
+  const df = new Map();
+  docs.forEach(d => d.terms.forEach((_, t) => df.set(t, (df.get(t) || 0) + 1)));
+  docs.idf = t => Math.log(1 + (docs.length - (df.get(t) || 0) + 0.5) / ((df.get(t) || 0) + 0.5));
+  docs.avg = docs.reduce((a, d) => a + d.len, 0) / docs.length;
+  return docs;
+}
+
+// Markdown: "## REGEL 5 – MANNSCHAFTEN", "### SITUATION 5.2", question lines, "**ANTWORT**", answer lines.
+function parseSituations(md) {
+  const out = [];
+  let rule = '', cur = null;
+  for (const line of md.split('\n')) {
+    let m;
+    if ((m = line.match(/^## (REGEL .*)/))) { rule = m[1].toLowerCase().replace(/(^|[\s(-])\S/g, c => c.toUpperCase()); cur = null; }
+    else if ((m = line.match(/^### SITUATION (\S+)/))) out.push(cur = { id: m[1], rule, q: '', a: '' });
+    else if (line.startsWith('#')) cur = null;
+    else if (cur && line.trim() === '**ANTWORT**') cur.inA = true;
+    else if (cur && line.trim()) cur[cur.inA ? 'a' : 'q'] += (cur[cur.inA ? 'a' : 'q'] ? '\n' : '') + line.trim();
+  }
+  // Rules the answer cites ("Regel 5.2; Regel 78.5 (IV)", "Regeln 4 und 34.7") → for the BEV reference.
+  out.forEach(s => { delete s.inA; s.cites = [...s.a.matchAll(/Regeln?((?:[\s,;]*(?:und|oder|bzw\.)?\s*\d{1,3}(?:\.\d{1,2})?(?:\s*\([IVX]+\))?)+)/g)]
+    .flatMap(m => m[1].match(/\d{1,3}(?:\.\d{1,2})?/g)); });
+  return out;
+}
 
 async function loadRules() {
   try {
     const res = await fetch(chrome.runtime.getURL('regelwerk.json'));
     if (!res.ok) return;
-    rules = (await res.json()).map(r => {
-      const terms = new Map();
-      // rule name too: sections are often just "59.2 Kleine Strafe" under "Regel 59 – Check mit dem Stock"
-      const all = r.title + ' ' + r.rule + ' ' + r.text;
-      ruleTerms(all).forEach(t => terms.set(t, (terms.get(t) || 0) + 1));
-      tokenize(all).forEach(w => ruleWords.set(w, (ruleWords.get(w) || 0) + 1));
-      return { ...r, terms, len: [...terms.values()].reduce((a, b) => a + b, 0) };
-    });
-    const df = new Map();
-    rules.forEach(r => r.terms.forEach((_, t) => df.set(t, (df.get(t) || 0) + 1)));
-    ruleIdf = t => Math.log(1 + (rules.length - (df.get(t) || 0) + 0.5) / ((df.get(t) || 0) + 0.5));
+    // rule name too: sections are often just "59.2 Kleine Strafe" under "Regel 59 – Check mit dem Stock"
+    const all = r => r.title + ' ' + r.rule + ' ' + r.text;
+    rules = buildIndex(await res.json(), all);
+    rules.forEach(r => tokenize(all(r)).forEach(w => ruleWords.set(w, (ruleWords.get(w) || 0) + 1)));
+    ruleIdf = rules.idf;
   } catch { /* no regelwerk.json → feature off */ }
+  try {
+    const res = await fetch(chrome.runtime.getURL('Situation-Handbook-DE/IIHF-Situation-Handbook-2026-27-DE.md'));
+    if (res.ok) situations = buildIndex(parseSituations(await res.text()), s => s.rule + ' ' + s.q + ' ' + s.a);
+  } catch { /* no handbook → no situations */ }
 }
 
 // Questions glue words the rulebook keeps apart ("Stockcheck" vs. "Check mit dem Stock"):
@@ -794,17 +848,25 @@ function splitCompounds(text) {
   return parts.length ? text + ' ' + parts.join(' ') : text;
 }
 
-function searchRules(query, n = 5) {
-  if (!rules) return [];
+function searchRules(query, n = 5, docs = rules) {
+  if (!docs) return [];
   const q = [...new Set(ruleTerms(query))];
-  const avg = rules.reduce((a, r) => a + r.len, 0) / rules.length;
-  return rules.map(r => ({
+  return docs.map(r => ({
     r,
     score: q.reduce((sum, t) => {
       const tf = r.terms.get(t) || 0;
-      return sum + (tf && ruleIdf(t) * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * r.len / avg)));
+      return sum + (tf && docs.idf(t) * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * r.len / docs.avg)));
     }, 0),
   })).sort((a, b) => b.score - a.score).slice(0, n).filter(h => h.score > 0);
+}
+
+// Best handbook situations: those citing a rule of the BEV reference first, then by keywords.
+function findSituations(query, ref, n = 2) {
+  const hits = searchRules(query, situations?.length, situations).map(h => h.r);
+  const nums = ref ? [...ref.matchAll(/RG\.?\s*(\d{1,3}(?:\.\d{1,2})?)/g)].map(m => m[1]) : [];
+  const cited = hits.filter(s => nums.some(n => s.cites.includes(n) || s.cites.includes(n.split('.')[0]) ||
+    s.cites.some(c => c.startsWith(n.split('.')[0] + '.'))));
+  return [...new Set([...cited, ...hits])].slice(0, n);
 }
 
 // Sentence of the section that shares the rarest/most terms with the query (IDF-weighted, so
@@ -846,6 +908,11 @@ function renderRules(question, answers, ref) {
   const keys = answerKeys(question, answers), hl = t => markKeys(t, keys);
   const upd = u => `<div class="cm-cmp-update">🆕 <b>${escapeHtml(u.id.replace('🆕 ', ''))} – ` +
     `${escapeHtml(u.title)} (${escapeHtml(u.rule)}):</b> ${hl(u.text)}</div>`;
+  const sits = findSituations(query, ref);
+  const sitHtml = sits.length ? `<div class="cm-cmp-score">🎯 Passende Situationen (Situation Handbook)</div>` +
+    sits.map(s => `<details class="cm-cmp-sit"><summary><b>Situation ${escapeHtml(s.id)}</b>` +
+      `<span class="cm-cmp-rule">${escapeHtml(s.rule)}</span><br>„${hl(bestSentence(s.q, query))}“</summary>` +
+      `<div class="cm-cmp-ruletext">${hl(s.q)}\n\n<b>Antwort:</b> ${hl(s.a)}</div></details>`).join('') : '';
   return `<div class="cm-cmp-rules">` +
     (ref ? `<div class="cm-cmp-good">✅ Laut BEV-Lösung: ${escapeHtml(ref)}</div>` : '') +
     `<div class="cm-cmp-score">📖 Passende Regelstellen · <mark class="cm-key">markiert</mark> = Wörter aus den Antworten</div>` +
@@ -853,7 +920,7 @@ function renderRules(question, answers, ref) {
       `<details><summary><b>${escapeHtml(r.id)} ${escapeHtml(r.title)}</b>` +
       `<span class="cm-cmp-rule">${escapeHtml(r.rule)}</span><br>„${hl(bestSentence(r.text, query))}“</summary>` +
       `<div class="cm-cmp-ruletext">${hl(r.text)}</div></details>` +
-      updatesFor(r).map(upd).join('')).join('') + '</div>';
+      updatesFor(r).map(upd).join('')).join('') + sitHtml + '</div>';
 }
 
 // Exact key first; else same question text with other option order/wording, if only one exists.
@@ -1263,7 +1330,9 @@ function exportAnswers() {
   }
   // BEV rule references ride along under a reserved key, so it stays one file to import.
   const refs = Object.keys(ruleRefs).length ? { [REFS_EXPORT]: ruleRefs } : {};
-  const data = JSON.stringify({ ...knownAnswers, ...refs }, null, 2);
+  // Unconfirmed test clicks (see mergePending) — exported for checking by hand, never imported.
+  const pend = Object.keys(pendingAnswers).length ? { [PENDING_EXPORT]: pendingAnswers } : {};
+  const data = JSON.stringify({ ...knownAnswers, ...refs, ...pend }, null, 2);
   const blob = new Blob([data], { type: 'application/json' });
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
@@ -1458,6 +1527,7 @@ function importAnswers(file) {
       if (typeof imported !== 'object' || Array.isArray(imported)) throw new Error();
       const refs = imported[REFS_EXPORT] || {};
       delete imported[REFS_EXPORT];
+      delete imported[PENDING_EXPORT];   // unconfirmed clicks are no answers
       if (Object.keys(refs).length) {
         Object.assign(ruleRefs, refs);
         if (isContextValid()) try { chrome.storage.local.set({ [REFS_KEY]: ruleRefs }); } catch {}

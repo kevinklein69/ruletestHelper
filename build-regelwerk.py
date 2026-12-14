@@ -1,6 +1,8 @@
 """Zerlegt das Regelbuch-PDF in Abschnitte (z. B. "63.7. Zugesprochenes Tor") → regelwerk.json.
 Ein BEV-Regel-Update-PDF ("REGEL-UPDATE 2026/27") wird erkannt; dessen Einträge bekommen
 `update` + `refs` (betroffene Regeln) und werden in der Extension bei diesen Regeln angezeigt.
+Die BEV-Durchführungsbestimmungen ("DFBst") werden ebenfalls erkannt: Hauptteil nach Ziffern
+(3.4.2.2 …), von den Anlagen nur die spielrelevanten (Spielmodus, Schiedsrichterordnung, Penaltyschießen …).
 
 Aufruf:  python3 build-regelwerk.py "<Regelbuch>.pdf" ["<Regel-Update>.pdf" ...]
 Braucht pypdf (pip install pypdf).
@@ -62,11 +64,63 @@ def lone_letters(words, vocab):
         out.append(w); i += 1
     return out
 
+# Ligaturen in der DFBst-Schrift: "WeƩkampf", "BesƟmmungen", "MeisterschaŌ", "˜nderungen" …
+LIGATURES = str.maketrans({'Ʃ': 'tt', 'Ɵ': 'ti', 'Ō': 'ft', 'ī': 'ff', 'Į': 'fi', 'Ň': 'fl', 'ƞ': 'tf',
+                           'ĩ': 'fb', 'ĸ': 'ffi', 'ŏ': 'fft', '˜': 'Ä', '\x0c': 'tt', '\x11': 'ft', '\x1d': 'ft',
+                           '\x1c': 'ff', '\x16': 'ti', '\u202f': ' ', '\uf0b7': '•', '●': '•'})
+# … und in einer anderen Schrift als Buchstaben mitten im Wort: "betreNende", "enUällt", "beAndet", "Aufsp4icht"
+MID_LIG = {'N': 'ff', 'U': 'tf', 'A': 'fi', 'I': 'ti', 'J': 'ffi', '4': 'fl'}
+fix_ligatures = lambda t: re.sub(r'(?<=[a-zäöü])([NUAIJ4])(?=[a-zäöü])', lambda m: MID_LIG[m.group(1)], t.translate(LIGATURES))
+DFB_FOOT = re.compile(r'^\s*(Durchführungsbestimmungen Eishockey.*?|Anlage\s*(\w+):\s*(.*?))\s+Seite\s+\d+')
+DFB_ANLAGEN = set('BCDLMNQ')     # Spielmodus, Altersklassen, Schiedsrichterordnung, Altersgrenzen, Penaltyschießen
+DFB_CHAPTER = re.compile(r'^\s*(\d{1,2})\.\s+([A-ZÄÖÜ][^\d]*?)\s*$')
+DFB_HEAD = re.compile(r'^\s*(\d{1,2}(?:\.\d{1,2}){1,4})\.?\s+(\S.*?)\s*$')
+
+def dfbst_sections(pages):
+    out, chapter, cur, last = [], None, None, ()
+    for text in pages:
+        text = fix_ligatures(text)
+        foot = next((m for m in map(DFB_FOOT.match, text.splitlines()) if m), None)
+        if not foot:
+            continue
+        lines = [l for l in text.splitlines() if not (DFB_FOOT.match(l) or 'Eissport-Verband e.V.' in l or l.strip().startswith('___'))]
+        if foot.group(2):                                   # Anlage: eine Seite = ein Abschnitt
+            if foot.group(2) in DFB_ANLAGEN:
+                out.append({'id': 'DFBst Anlage ' + foot.group(2), 'title': foot.group(3).strip(),
+                            'rule': 'BEV-Durchführungsbestimmungen 2026/27', 'text': ' '.join(l.strip() for l in lines)})
+            continue
+        if sum(bool(re.match(r'\s*\d{1,2}(\.\d{1,2})*.?\s+[A-Za-zÄÖÜ].*\s\d{1,3}(-\d{1,3})?\s*$', l)) for l in lines) > 5:
+            continue                                        # Inhaltsverzeichnis
+        for line in lines:
+            m = DFB_CHAPTER.match(line)
+            if m and len(m.group(2)) < 60:
+                chapter, last = m.group(1), (int(m.group(1)),)
+                rule = f'BEV-Durchführungsbestimmungen – {chapter}. {m.group(2).strip()}'
+                continue
+            m = DFB_HEAD.match(line)
+            # nur der nächste Punkt oder ein Unterpunkt (1–2 übersprungen ok): "… gemäß Ziffer ⏎ 1.3.3.3
+            # zugelassen" ist ein Verweis
+            new = tuple(map(int, m.group(1).split('.'))) if m else ()
+            if m and chapter and new[0] == int(chapter) and new[:-1] == (last + (0,) * 5)[:len(new) - 1] \
+                    and 0 < new[-1] - (last + (0,) * 5)[len(new) - 1] <= 3:
+                num, rest = m.groups()
+                last = tuple(map(int, num.split('.')))
+                is_title = len(rest) <= 80 and not rest.endswith(('.', ',', ':', ';'))
+                parent = next((s['title'] for s in reversed(out) if num.startswith(s['id'][6:] + '.')), '')
+                cur = {'id': 'DFBst ' + num, 'title': rest if is_title else parent, 'rule': rule,
+                       'text': '' if is_title else rest}
+                out.append(cur)
+            elif cur and line.strip():
+                cur['text'] += ' ' + line.strip()
+    return out
+
 def sections(path):
     pages = [p.extract_text() or '' for p in PdfReader(path).pages]
     m = re.search(r'REGEL-UPDATE\s+(\S+)', pages[0])
     if m:
         return update_sections('\n'.join(pages), 'Regel-Update ' + m.group(1))
+    if 'Durchführungsbestimmungen' in pages[0]:
+        return clean(dfbst_sections(pages))
     out, rule, cur = [], '', None
     for text in pages:
         for line in text.splitlines():
@@ -88,6 +142,9 @@ def sections(path):
             # VERGEHEN"), Tabellenköpfe, Seitenzahlen oder "(I)" – im Fließtext landen sie mitten im Satz.
             if cur and re.search(r'[a-zäöüß]', line):
                 cur['text'] += ' ' + line.strip()
+    return clean(out)
+
+def clean(out):
     for s in out:   # Silbentrennung "Regel- werk" → "Regelwerk" (nicht "Spieler- oder"), Leerraum glätten
         t = re.sub(r'(\w) ?- (?!(?:und|oder|bzw|sowie)\b)(\w)', r'\1\2', s['text'])
         t = re.sub(r'(?<!\bund)(?<!\boder)(\w) -(\w)', r'\1-\2', t)            # "Break -Aways"
